@@ -1,0 +1,321 @@
+metadata:
+  version: "1"
+  dependencies:
+    apps:
+      - id: dynatrace.automations
+        version: ^1.2217.1
+  inputs: []
+workflow:
+  title: limits calc and ingest public - single object schemas
+  tasks:
+    sfm_bookmark:
+      name: sfm_bookmark
+      description: Make use of Dynatrace Grail data in your workflow.
+      action: dynatrace.automations:execute-dql-query
+      input:
+        query: data record(dt_limits_single_object_workflow = 1)
+      position:
+        x: -1
+        y: 1
+      predecessors: []
+    get_single_object_schemas:
+      name: get_single_object_schemas
+      description: List all non-multiObject schema IDs
+      action: dynatrace.automations:run-javascript
+      input:
+        script: |-
+          import { settingsSchemasClient } from "@dynatrace-sdk/client-classic-environment-v2";
+
+          export default async function () {
+            const schemasResponse =
+              await settingsSchemasClient.getAvailableSchemaDefinitions({
+                fields: "schemaId,multiObject",
+              });
+
+            // Non-multiObject schemas hold one object per scope, so their limits
+            // are defined on list/set properties inside the value.
+            return schemasResponse.items
+              .filter((schemaItem) => schemaItem.multiObject !== true)
+              .map((schemaItem) => schemaItem.schemaId);
+          }
+      customSampleResult:
+        - builtin:alerting.profile
+        - builtin:anomaly-detection.services
+        - builtin:rum.web.enablement
+      position:
+        x: 0
+        y: 1
+      predecessors: []
+      retry:
+        count: 5
+        delay: 30
+        failedLoopIterationsOnly: true
+    get_limits:
+      name: get_limits
+      description: >-
+        For one schema, find list/set properties with maxObjects and measure the
+        longest list currently used per scope. Returns an array of rows (or nothing
+        if the schema defines no list limit).
+      action: dynatrace.automations:run-javascript
+      input:
+        script: |-
+          import { actionExecution } from "@dynatrace-sdk/automation-utils";
+          import {
+            settingsObjectsClient,
+            settingsSchemasClient,
+          } from "@dynatrace-sdk/client-classic-environment-v2";
+
+          // '#/types/Foo' or {'$ref': '#/types/Foo'} -> 'Foo'
+          const refName = (node) => {
+            if (node && typeof node === "object") node = node["$ref"];
+            if (typeof node === "string" && node.startsWith("#/")) {
+              return node.substring(node.lastIndexOf("/") + 1);
+            }
+            return null;
+          };
+
+          // Classify a property: list | object | scalar
+          const describe = (prop, types) => {
+            const t = prop.type;
+            const ref = refName(prop["$ref"]) || refName(t);
+            if (t === "list" || t === "set") {
+              return { kind: "list", props: {}, item: prop.items || {}, ref };
+            }
+            if (ref && types[ref] && types[ref].properties) {
+              return { kind: "object", props: types[ref].properties, item: {}, ref };
+            }
+            return { kind: "scalar", props: {}, item: {}, ref };
+          };
+
+          const join = (path, name) => (path ? `${path}.${name}` : name);
+
+          // {property path: maxObjects} for every list/set with a limit
+          const staticListLimits = (detail) => {
+            const types = detail.types || {};
+            const out = {};
+            const visit = (prop, path, seen) => {
+              const d = describe(prop, types);
+              if (d.kind === "list") {
+                if (prop.maxObjects) out[path] = prop.maxObjects;
+                visit(d.item, path + "[]", seen);
+              } else if (d.kind === "object") {
+                if (seen.has(d.ref)) return; // recursive type
+                const next = new Set(seen).add(d.ref);
+                for (const [name, child] of Object.entries(d.props)) {
+                  visit(child, join(path, name), next);
+                }
+              }
+            };
+            for (const [name, child] of Object.entries(detail.properties || {})) {
+              visit(child, name, new Set());
+            }
+            return out;
+          };
+
+          // {property path: longest list length} for one object value
+          const measureLists = (value, detail) => {
+            const types = detail.types || {};
+            const acc = {};
+            const visit = (val, prop, path) => {
+              const d = describe(prop, types);
+              if (d.kind === "list" && Array.isArray(val)) {
+                acc[path] = Math.max(acc[path] ?? 0, val.length);
+                for (const el of val) visit(el, d.item, path + "[]");
+              } else if (d.kind === "object" && val && typeof val === "object") {
+                for (const [name, child] of Object.entries(d.props)) {
+                  if (name in val) visit(val[name], child, join(path, name));
+                }
+              }
+            };
+            if (value && typeof value === "object") {
+              for (const [name, child] of Object.entries(detail.properties || {})) {
+                if (name in value) visit(value[name], child, name);
+              }
+            }
+            return acc;
+          };
+
+          export default async function ({ action_execution_id }) {
+            const actionEx = await actionExecution(action_execution_id);
+            const schemaId = actionEx.loopItem.schema;
+
+            const detail = await settingsSchemasClient
+              .getSchemaDefinition({ schemaId })
+              .catch((e) => {
+                console.log(`Failed to retrieve schema definition for ${schemaId}: ${e}`);
+              });
+            if (!detail) return;
+
+            const listLimits = staticListLimits(detail);
+            if (Object.keys(listLimits).length === 0) return; // nothing to report
+
+            // Read all objects of the schema (all scopes), following pagination.
+            const objects = [];
+            let params = { schemaIds: schemaId, fields: "objectId,scope,value", pageSize: 500 };
+            try {
+              while (true) {
+                const page = await settingsObjectsClient.getSettingsObjects(params);
+                objects.push(...(page.items ?? []));
+                if (!page.nextPageKey) break;
+                params = { nextPageKey: page.nextPageKey }; // no other params allowed
+              }
+            } catch (e) {
+              console.log(`Retrieving ${schemaId} failed with ${e}`);
+              return;
+            }
+
+            // (scope, path) -> longest list
+            const usage = {};
+            const scopes = new Set();
+            for (const obj of objects) {
+              const scope = obj.scope ?? "unknown";
+              scopes.add(scope);
+              for (const [path, length] of Object.entries(measureLists(obj.value, detail))) {
+                if (!(path in listLimits)) continue;
+                const key = `${scope}\u0000${path}`;
+                usage[key] = Math.max(usage[key] ?? 0, length);
+              }
+            }
+            if (scopes.size === 0) scopes.add("(no objects)");
+
+            const rows = [];
+            for (const scope of scopes) {
+              for (const [property, max] of Object.entries(listLimits)) {
+                const current = usage[`${scope}\u0000${property}`] ?? 0;
+                rows.push({
+                  schemaId,
+                  displayName: detail.displayName,
+                  description: detail.description,
+                  scope,
+                  property,
+                  limit: max,
+                  current,
+                  pct: max ? Math.round((current / max) * 1000) / 10 : 0,
+                });
+              }
+            }
+            console.log(`${schemaId}: ${rows.length} row(s)`);
+            return rows;
+          }
+      customSampleResult:
+        - - schemaId: app:dynatrace.launcher:home.launchpad
+            displayName: Launchpad
+            description: ""
+            scope: environment
+            property: groupLaunchpads
+            limit: 10
+            current: 3
+            pct: 30
+      position:
+        x: 0
+        y: 2
+      predecessors:
+        - get_single_object_schemas
+      conditions:
+        states:
+          get_single_object_schemas: OK
+      retry:
+        count: 5
+        delay: 30
+        failedLoopIterationsOnly: true
+      timeout: 3600
+      concurrency: 5
+      withItems: schema in {{ result("get_single_object_schemas") }}
+    cleanup:
+      name: cleanup
+      description: Drop empty iterations and flatten the per-schema row arrays
+      action: dynatrace.automations:run-javascript
+      input:
+        script: |-
+          import { executionsClient } from '@dynatrace-sdk/client-automation';
+
+          export default async function ({ execution_id }) {
+            const config = { executionId: execution_id, id: 'get_limits' };
+            const limitsResult = await executionsClient.getTaskExecutionResult(config);
+
+            // Each loop iteration returns an array of rows, or nothing.
+            const final = limitsResult
+              .flat()
+              .filter((elem) =>
+                elem != null &&
+                !(typeof elem === 'object' && Object.keys(elem).length === 0));
+
+            console.log(`${final.length} limit rows`);
+            return final;
+          }
+      position:
+        x: 0
+        y: 3
+      predecessors:
+        - get_limits
+      conditions:
+        states:
+          get_limits: OK
+    summary:
+      name: summary
+      description: Build a custom task running js Code
+      action: dynatrace.automations:run-javascript
+      input:
+        script: |-
+          import { execution } from '@dynatrace-sdk/automation-utils';
+
+          export default async function ({ executionId }) {
+            const ex = await execution(executionId);
+            const cleanup = await ex.result('cleanup');
+
+            return cleanup;
+          }
+      position:
+        x: 0
+        y: 4
+      predecessors:
+        - cleanup
+      conditions:
+        states:
+          cleanup: OK
+    ingest:
+      name: ingest
+      description: Ingest the results as bizevents
+      action: dynatrace.automations:run-javascript
+      input:
+        script: |-
+          import { executionsClient } from '@dynatrace-sdk/client-automation';
+
+          export default async function ({ execution_id }) {
+
+            const limits = {executionId: execution_id, id: 'summary'};
+            const data = await executionsClient.getTaskExecutionResult(limits);
+
+            const updatedArray = data.map(obj => ({
+              ...obj,
+              "event.type": 'dynatrace.limits.single_object'
+            }));
+
+            const ingestResult = await fetch(
+              "/platform/classic/environment-api/v2/bizevents/ingest",
+              {
+                method: "POST",
+                headers: {
+                  "Content-Type": "application/json",
+                },
+                body: JSON.stringify(updatedArray),
+              }
+            );
+            console.log(ingestResult);
+
+            return updatedArray;
+          }
+      position:
+        x: 0
+        y: 5
+      predecessors:
+        - summary
+      conditions:
+        states:
+          summary: OK
+  description: ""
+  trigger: {}
+  schemaVersion: 3
+  result: null
+  input: {}
+  type: STANDARD
